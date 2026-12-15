@@ -19,10 +19,7 @@ var Analyzer = &analysis.Analyzer{
 func run(pass *analysis.Pass) (interface{}, error) {
 	inspect := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 
-	// We only care about type declarations
-	nodeFilter := []ast.Node{
-		(*ast.TypeSpec)(nil),
-	}
+	nodeFilter := []ast.Node{(*ast.TypeSpec)(nil)}
 
 	inspect.Preorder(nodeFilter, func(n ast.Node) {
 		typeSpec := n.(*ast.TypeSpec)
@@ -44,8 +41,24 @@ func run(pass *analysis.Pass) (interface{}, error) {
 			return
 		}
 
+		// EDGE CASE FIX #1: Skip empty interfaces (interface{} / any)
+		// Every type in the universe implements these, so they are never
+		// "single implementation" candidates.
+		if ifaceTypeObj.NumMethods() == 0 && ifaceTypeObj.NumEmbeddeds() == 0 {
+			return
+		}
+
+		// EDGE CASE FIX #2: Skip generic (parameterized) interfaces
+		// types.Implements doesn't work on uninstantiated generic types.
+		// We'd need to instantiate them with concrete type arguments to check.
+		if named, ok := obj.Type().(*types.Named); ok {
+			if tp := named.TypeParams(); tp != nil && tp.Len() > 0 {
+				return
+			}
+		}
+
 		ifaceName := typeSpec.Name.Name
-		var implementers []string
+		implementers := make(map[*types.TypeName]string)
 
 		// 3. Scan all named types in the current package scope
 		scope := pass.Pkg.Scope()
@@ -59,9 +72,21 @@ func run(pass *analysis.Pass) (interface{}, error) {
 				continue
 			}
 
-			// We only care about named types (like structs)
-			named, ok := obj.Type().(*types.Named)
+			// EDGE CASE FIX #3: Handle type aliases (Go 1.22+)
+			// `type MyAlias = MyStruct` creates a *types.Alias, not *types.Named.
+			// We must unwrap it to get the underlying named type.
+			actualType := obj.Type()
+			if alias, ok := actualType.(*types.Alias); ok {
+				actualType = types.Unalias(alias)
+			}
+
+			named, ok := actualType.(*types.Named)
 			if !ok {
+				continue
+			}
+
+			// Skip if the named type itself is generic (uninstantiated)
+			if named.TypeParams() != nil && named.TypeParams().Len() > 0 {
 				continue
 			}
 			if _, isInterface := named.Underlying().(*types.Interface); isInterface {
@@ -74,17 +99,21 @@ func run(pass *analysis.Pass) (interface{}, error) {
 			implementsPointer := types.Implements(types.NewPointer(named), ifaceTypeObj)
 
 			if implementsValue || implementsPointer {
-				implementers = append(implementers, name)
+				implementers[named.Obj()] = named.Obj().Name()
 			}
 		}
 
 		// 5. Report if exactly one implementation is found
 		if len(implementers) == 1 {
+			var implementer string
+			for _, name := range implementers {
+				implementer = name
+			}
 			pass.Reportf(
 				typeSpec.Pos(),
 				"interface %q has only one implementation in this package: %q. Review whether this abstraction provides sufficient architectural value (e.g., testing, future-proofing) or if it is unnecessary complexity.",
 				ifaceName,
-				implementers[0],
+				implementer,
 			)
 		}
 	})
