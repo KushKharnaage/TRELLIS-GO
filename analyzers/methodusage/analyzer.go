@@ -27,154 +27,240 @@ func run(pass *analysis.Pass) (interface{}, error) {
 			return
 		}
 
-		interfaceParams := make(map[string]*types.Interface)
-		parameterVars := make(map[*types.Var]string)
+		// 1. Map parameter *objects* (not just names) to their interface types.
+		//    Using *types.Var objects lets us detect shadowing correctly.
+		type paramInfo struct {
+			obj   *types.Var // the parameter's types.Var object
+			iface *types.Interface
+			name  string
+		}
+		params := make(map[*types.Var]*paramInfo)
+		nameToParam := make(map[string]*paramInfo)
+
 		for _, field := range funcDecl.Type.Params.List {
-			typ := pass.TypesInfo.TypeOf(field.Type)
-			if typ == nil {
+			fieldType := pass.TypesInfo.TypeOf(field.Type)
+			if fieldType == nil {
 				continue
 			}
-			iface, ok := typ.Underlying().(*types.Interface)
+
+			// Variadic parameters are represented by an *ast.Ellipsis in Field.Type.
+			if ellipsis, ok := field.Type.(*ast.Ellipsis); ok {
+				fieldType = pass.TypesInfo.TypeOf(ellipsis.Elt)
+				if fieldType == nil {
+					continue
+				}
+			}
+
+			// Handle generic type parameters: `func Foo[T Iface](t T)`
+			if tp, ok := fieldType.(*types.TypeParam); ok {
+				if bound, ok := tp.Constraint().(*types.Interface); ok {
+					fieldType = bound
+				}
+			}
+
+			iface, ok := fieldType.Underlying().(*types.Interface)
 			if !ok || iface.NumMethods() <= 1 {
 				continue
 			}
+
 			for _, name := range field.Names {
-				interfaceParams[name.Name] = iface
-				if variable, ok := pass.TypesInfo.Defs[name].(*types.Var); ok {
-					parameterVars[variable] = name.Name
+				obj := pass.TypesInfo.Defs[name]
+				if obj == nil {
+					continue
 				}
+				paramVar, ok := obj.(*types.Var)
+				if !ok {
+					continue
+				}
+				info := &paramInfo{obj: paramVar, iface: iface, name: name.Name}
+				params[paramVar] = info
+				nameToParam[name.Name] = info
 			}
 		}
 
-		if len(interfaceParams) == 0 {
+		if len(params) == 0 {
 			return
 		}
 
-		calledMethods := make(map[string]map[string]bool)
-		aliases := make(map[*types.Var]string)
-		for paramName := range interfaceParams {
-			calledMethods[paramName] = make(map[string]bool)
+		// 2. Track called methods per parameter OBJECT (not name)
+		calledMethods := make(map[*types.Var]map[string]bool)
+		for p := range params {
+			calledMethods[p] = make(map[string]bool)
 		}
 
-		resolveParam := func(ident *ast.Ident) (string, bool) {
-			variable, _ := pass.TypesInfo.Uses[ident].(*types.Var)
-			if variable == nil {
-				variable, _ = pass.TypesInfo.Defs[ident].(*types.Var)
+		// Map from alias *types.Var object -> original param *types.Var object
+		aliases := make(map[*types.Var]*types.Var)
+
+		resolveAlias := func(variable *types.Var) *types.Var {
+			for aliases[variable] != nil {
+				variable = aliases[variable]
 			}
-			if paramName, ok := parameterVars[variable]; ok {
-				return paramName, true
-			}
-			paramName, ok := aliases[variable]
-			return paramName, ok
+			return variable
 		}
 
+		// Helper: register an alias assignment (handles `:=`, `=`, and `var x = y`)
+		registerAlias := func(lhsIdent, rhsIdent *ast.Ident) {
+			rhsObj := pass.TypesInfo.Uses[rhsIdent]
+			if rhsObj == nil {
+				return
+			}
+			rhsVar, ok := rhsObj.(*types.Var)
+			if !ok {
+				return
+			}
+			original := resolveAlias(rhsVar)
+			if _, isParam := params[original]; !isParam {
+				return
+			}
+
+			lhsObj := pass.TypesInfo.Defs[lhsIdent]
+			if lhsObj == nil {
+				return
+			}
+			lhsVar, ok := lhsObj.(*types.Var)
+			if !ok {
+				return
+			}
+			aliases[lhsVar] = original
+			calledMethods[lhsVar] = make(map[string]bool)
+		}
+
+		registerRangeAlias := func(lhsIdent, rhsIdent *ast.Ident) {
+			rhsObj, _ := pass.TypesInfo.Uses[rhsIdent].(*types.Var)
+			if rhsObj == nil {
+				return
+			}
+			original := resolveAlias(rhsObj)
+			if _, isParam := params[original]; !isParam {
+				return
+			}
+
+			lhsObj := pass.TypesInfo.Defs[lhsIdent]
+			if lhsObj == nil {
+				lhsObj = pass.TypesInfo.Uses[lhsIdent]
+			}
+			lhsVar, ok := lhsObj.(*types.Var)
+			if !ok {
+				return
+			}
+			aliases[lhsVar] = original
+			calledMethods[lhsVar] = make(map[string]bool)
+		}
+
+		// 3. AST Traversal
 		ast.Inspect(funcDecl.Body, func(node ast.Node) bool {
-			switch statement := node.(type) {
-			case *ast.AssignStmt:
-				if len(statement.Lhs) == 1 {
-					lhs, lhsOK := statement.Lhs[0].(*ast.Ident)
-					var paramName string
-					var rhsIsAlias bool
-					if len(statement.Rhs) == 1 {
-						if rhs, rhsOK := statement.Rhs[0].(*ast.Ident); rhsOK {
-							paramName, rhsIsAlias = resolveParam(rhs)
-						}
-					}
-
-					variable, _ := pass.TypesInfo.Defs[lhs].(*types.Var)
-					if variable == nil {
-						variable, _ = pass.TypesInfo.Uses[lhs].(*types.Var)
-					}
-					if lhsOK && variable != nil {
-						delete(aliases, variable)
-						if rhsIsAlias {
-							aliases[variable] = paramName
-						}
-					}
-				}
-			case *ast.ValueSpec:
-				if len(statement.Names) == 1 && len(statement.Values) == 1 {
-					lhs := statement.Names[0]
-					variable, _ := pass.TypesInfo.Defs[lhs].(*types.Var)
-					if variable != nil {
-						delete(aliases, variable)
-						if rhs, ok := statement.Values[0].(*ast.Ident); ok {
-							if paramName, ok := resolveParam(rhs); ok {
-								aliases[variable] = paramName
-							}
-						}
+			// Handle `x := dp` and `x, y := a, dp`
+			if assign, ok := node.(*ast.AssignStmt); ok {
+				for i := 0; i < len(assign.Lhs) && i < len(assign.Rhs); i++ {
+					lhsIdent, lOk := assign.Lhs[i].(*ast.Ident)
+					rhsIdent, rOk := assign.Rhs[i].(*ast.Ident)
+					if lOk && rOk {
+						registerAlias(lhsIdent, rhsIdent)
 					}
 				}
 			}
 
-			callExpr, ok := node.(*ast.CallExpr)
-			if !ok {
-				return true
+			if valueSpec, ok := node.(*ast.ValueSpec); ok {
+				for i := 0; i < len(valueSpec.Names) && i < len(valueSpec.Values); i++ {
+					lhsIdent := valueSpec.Names[i]
+					rhsIdent, rhsOK := valueSpec.Values[i].(*ast.Ident)
+					if rhsOK {
+						registerAlias(lhsIdent, rhsIdent)
+					}
+				}
 			}
-			selExpr, ok := callExpr.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
+
+			if rangeStmt, ok := node.(*ast.RangeStmt); ok {
+				lhs, lhsOK := rangeStmt.Value.(*ast.Ident)
+				rhs, rhsOK := rangeStmt.X.(*ast.Ident)
+				if lhsOK && rhsOK {
+					registerRangeAlias(lhs, rhs)
+				}
 			}
-			ident, ok := selExpr.X.(*ast.Ident)
+
+			// Track method calls AND method values (e.g., `f := dp.Process`)
+			selExpr, ok := node.(*ast.SelectorExpr)
 			if !ok {
 				return true
 			}
 
-			paramName, isTrackedParam := resolveParam(ident)
-			if !isTrackedParam {
+			var ident *ast.Ident
+			switch receiver := selExpr.X.(type) {
+			case *ast.Ident:
+				ident = receiver
+			case *ast.IndexExpr:
+				ident, _ = receiver.X.(*ast.Ident)
+			}
+			if ident == nil {
 				return true
 			}
-			iface := interfaceParams[paramName]
 
+			// CRITICAL: Resolve via types.Object to handle shadowing
+			identObj := pass.TypesInfo.Uses[ident]
+			if identObj == nil {
+				return true
+			}
+			identVar, ok := identObj.(*types.Var)
+			if !ok {
+				return true
+			}
+
+			// Resolve alias chain
+			targetVar := resolveAlias(identVar)
+
+			info, isTracked := params[targetVar]
+			if !isTracked {
+				return true
+			}
+
+			// Verify this is a method of the interface
 			selection := pass.TypesInfo.Selections[selExpr]
-			if selection != nil && selection.Kind() == types.MethodVal {
-				methodName := selection.Obj().Name()
-				for i := 0; i < iface.NumMethods(); i++ {
-					if iface.Method(i).Name() == methodName {
-						calledMethods[paramName][methodName] = true
-						break
-					}
+			if selection == nil || selection.Kind() != types.MethodVal {
+				return true
+			}
+			methodName := selection.Obj().Name()
+
+			for i := 0; i < info.iface.NumMethods(); i++ {
+				if info.iface.Method(i).Name() == methodName {
+					calledMethods[targetVar][methodName] = true
+					break
 				}
 			}
 
 			return true
 		})
 
-		for paramName, iface := range interfaceParams {
-			totalMethods := iface.NumMethods()
-			usedMethodsCount := len(calledMethods[paramName])
+		// 4. Report
+		for _, info := range params {
+			totalMethods := info.iface.NumMethods()
+			usedMethodsCount := len(calledMethods[info.obj])
 
 			if usedMethodsCount == 0 {
 				pass.Reportf(
-					funcDecl.Pos(),
+					info.obj.Pos(),
 					"function %q accepts interface parameter %q (%d methods) but invokes zero methods directly. Verify if this parameter is necessary or if usage is hidden behind indirect calls.",
 					funcDecl.Name.Name,
-					paramName,
+					info.name,
 					totalMethods,
 				)
-				continue
-			}
-			if usedMethodsCount == totalMethods {
-				continue
-			}
-
-			var unused []string
-			for i := 0; i < totalMethods; i++ {
-				methodName := iface.Method(i).Name()
-				if !calledMethods[paramName][methodName] {
-					unused = append(unused, methodName)
+			} else if usedMethodsCount < totalMethods {
+				var unused []string
+				for i := 0; i < totalMethods; i++ {
+					mName := info.iface.Method(i).Name()
+					if !calledMethods[info.obj][mName] {
+						unused = append(unused, mName)
+					}
 				}
+				pass.Reportf(
+					info.obj.Pos(),
+					"function %q accepts interface %q but only uses %d of its %d methods (unused: %v). Consider if a smaller, more focused interface would improve modularity.",
+					funcDecl.Name.Name,
+					info.name,
+					usedMethodsCount,
+					totalMethods,
+					unused,
+				)
 			}
-
-			pass.Reportf(
-				funcDecl.Pos(),
-				"function %q accepts interface %q but only uses %d of its %d methods (unused: %v). Consider if a smaller, more focused interface would improve modularity.",
-				funcDecl.Name.Name,
-				paramName,
-				usedMethodsCount,
-				totalMethods,
-				unused,
-			)
 		}
 	})
 
