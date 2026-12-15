@@ -23,3 +23,12 @@ func (c *ConcreteB) DoAnotherThing() {} // Pointer receiver
 type ConcreteC struct{}
 
 func (c ConcreteC) DoAnotherThing() {} // Value receiver
+
+type EmbeddedReader interface {
+	Read()
+}
+
+type ReaderWithMetadata interface {
+	EmbeddedReader
+	Metadata()
+}

@@ -64,6 +64,9 @@ func run(pass *analysis.Pass) (interface{}, error) {
 			if !ok {
 				continue
 			}
+			if _, isInterface := named.Underlying().(*types.Interface); isInterface {
+				continue
+			}
 
 			// 4. Check implementation (handles both value and pointer receivers)
 			// types.Implements(V, T) checks if V's method set satisfies T.
