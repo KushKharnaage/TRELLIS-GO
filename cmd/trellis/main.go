@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/yourusername/go-trellis/internal/config"
 	"github.com/yourusername/go-trellis/internal/loader"
 	"github.com/yourusername/go-trellis/internal/output"
 	"github.com/yourusername/go-trellis/internal/suggestions"
@@ -18,12 +19,14 @@ func main() {
 		"Filter by suggestion type (comma-separated: orphan,split,test-seam,unused)")
 	confidenceFlag := flag.String("confidence", "",
 		"Filter by confidence level (comma-separated: high,medium,low)")
+	outputFormatFlag := flag.String("output-format", "",
+		"Output format: human, json, sarif (overrides config file)")
 	jsonFlag := flag.Bool("json", false,
-		"Output findings as JSON (for CI/CD pipelines)")
+		"Shorthand for --output-format=json; false selects human")
 	outputFile := flag.String("output", "",
 		"Write output to file instead of stdout")
 	quietFlag := flag.Bool("quiet", false,
-		"Suppress output; only set exit code")
+		"Suppress all output; only set exit code")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "trellis — interface topology & allocation sentinel\n\n")
@@ -32,11 +35,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "The pattern is a Go package pattern (default: ./...).\n\n")
 		fmt.Fprintf(os.Stderr, "Flags:\n")
 		flag.PrintDefaults()
+		fmt.Fprintf(os.Stderr, "\nConfiguration:\n")
+		fmt.Fprintf(os.Stderr, "  Place a .trellis.yaml file in the current directory to configure\n")
+		fmt.Fprintf(os.Stderr, "  exclusions, rule thresholds, and output format. CLI flags override\n")
+		fmt.Fprintf(os.Stderr, "  config file values.\n")
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
-		fmt.Fprintf(os.Stderr, "  trellis ./...                         # Analyze entire module\n")
-		fmt.Fprintf(os.Stderr, "  trellis --type=split ./pkg/...        # Only split suggestions\n")
-		fmt.Fprintf(os.Stderr, "  trellis --json --output=report.json   # JSON report for CI\n")
-		fmt.Fprintf(os.Stderr, "  trellis --confidence=high ./...       # High-confidence only\n")
+		fmt.Fprintf(os.Stderr, "  trellis ./...                               # Analyze entire module\n")
+		fmt.Fprintf(os.Stderr, "  trellis --type=split ./pkg/...              # Only split suggestions\n")
+		fmt.Fprintf(os.Stderr, "  trellis --output-format=sarif ./...         # SARIF for GitHub Code Scanning\n")
+		fmt.Fprintf(os.Stderr, "  trellis --json --output=report.json         # JSON report for CI\n")
+		fmt.Fprintf(os.Stderr, "  trellis --confidence=high ./...             # High-confidence only\n")
 		fmt.Fprintf(os.Stderr, "\nExit codes:\n")
 		fmt.Fprintf(os.Stderr, "  0  No suggestions found\n")
 		fmt.Fprintf(os.Stderr, "  1  Suggestions found\n")
@@ -44,6 +52,39 @@ func main() {
 	}
 
 	flag.Parse()
+	jsonFlagSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "json" {
+			jsonFlagSet = true
+		}
+	})
+
+	if *outputFormatFlag != "" {
+		validFormats := map[string]bool{"human": true, "json": true, "sarif": true}
+		if !validFormats[*outputFormatFlag] {
+			fmt.Fprintf(os.Stderr, "Error: invalid --output-format %q (valid: human, json, sarif)\n", *outputFormatFlag)
+			os.Exit(2)
+		}
+	}
+
+	// --- Load Configuration ---
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
+		os.Exit(2)
+	}
+
+	// --- CLI Flags Override Config ---
+	if *outputFormatFlag != "" {
+		cfg.Output.Format = *outputFormatFlag
+	} else if *jsonFlag {
+		cfg.Output.Format = "json"
+	} else if jsonFlagSet {
+		cfg.Output.Format = "human"
+	}
+	if *outputFile != "" {
+		cfg.Output.File = *outputFile
+	}
 
 	// --- Parse Filters ---
 	typeFilter := parseCSV(*typesFlag)
@@ -89,16 +130,16 @@ func main() {
 			len(report.Interfaces), len(report.Usages))
 	}
 
-	// --- Generate Suggestions ---
-	allSuggestions := suggestions.Analyze(report)
+	// --- Generate Suggestions (with config) ---
+	allSuggestions := suggestions.Analyze(report, cfg)
 
 	// --- Apply Filters ---
 	filtered := applyFilters(allSuggestions, typeFilter, confidenceFilter)
 
 	// --- Output ---
 	var writer = os.Stdout
-	if *outputFile != "" {
-		f, err := os.Create(*outputFile)
+	if cfg.Output.File != "" {
+		f, err := os.Create(cfg.Output.File)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error creating output file: %v\n", err)
 			os.Exit(2)
@@ -108,12 +149,18 @@ func main() {
 	}
 
 	if !*quietFlag {
-		if *jsonFlag {
+		switch cfg.Output.Format {
+		case "json":
 			if err := output.PrintJSON(writer, mod.Path, filtered); err != nil {
 				fmt.Fprintf(os.Stderr, "Error writing JSON: %v\n", err)
 				os.Exit(2)
 			}
-		} else {
+		case "sarif":
+			if err := output.PrintSARIF(writer, mod.Path, filtered); err != nil {
+				fmt.Fprintf(os.Stderr, "Error writing SARIF: %v\n", err)
+				os.Exit(2)
+			}
+		default: // "human"
 			output.PrintHuman(writer, filtered)
 		}
 	}
