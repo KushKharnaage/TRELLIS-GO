@@ -2,29 +2,26 @@ package loader
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
 
-// Module represents a loaded Go module with all its packages.
+// Module represents a loaded Go module with all its internal packages.
 type Module struct {
 	Path         string
-	Packages     []*packages.Package
-	TestPackages []*packages.Package
+	Packages     []*packages.Package // Production packages
+	TestPackages []*packages.Package // Test variant packages (e.g., "pkg.test")
 }
 
 // Config controls how the module is loaded.
 type Config struct {
-	// Dir is the working directory for loading. Empty means current directory.
-	Dir string
-	// Patterns are the package patterns to load (e.g., "./...").
+	Dir      string
 	Patterns []string
 }
 
-// Load loads a Go module and all its packages, filtering out external dependencies.
+// Load loads a Go module and all its internal packages, strictly filtering out
+// the standard library, third-party dependencies, and sibling workspace modules.
 func Load(cfg Config) (*Module, error) {
 	if len(cfg.Patterns) == 0 {
 		cfg.Patterns = []string{"./..."}
@@ -38,80 +35,84 @@ func Load(cfg Config) (*Module, error) {
 			packages.NeedDeps |
 			packages.NeedTypes |
 			packages.NeedSyntax |
-			packages.NeedTypesInfo,
-		Tests: true, // Include test files for mocking analysis
+			packages.NeedTypesInfo |
+			packages.NeedModule, // Source of truth from go.mod
+		Tests: true,
 	}
 
 	allPkgs, err := packages.Load(pkgCfg, cfg.Patterns...)
 	if err != nil {
 		return nil, fmt.Errorf("packages.Load: %w", err)
 	}
-	// Standalone GOPATH-style fixtures (and older integrations) can live inside
-	// a repository that has a go.mod in an ancestor. Retry those directories
-	// in GOPATH mode when normal module loading finds nothing.
-	if len(allPkgs) == 0 && cfg.Dir != "" {
-		gopathCfg := *pkgCfg
-		gopathCfg.Env = append(os.Environ(),
-			"GO111MODULE=off",
-			"GOPATH="+filepath.Dir(cfg.Dir),
-		)
-		allPkgs, err = packages.Load(&gopathCfg, cfg.Patterns...)
-		if err != nil {
-			return nil, fmt.Errorf("packages.Load (GOPATH fallback): %w", err)
-		}
-	}
 
 	// Check for package-level errors
 	var loadErrors []string
 	for _, pkg := range allPkgs {
 		for _, e := range pkg.Errors {
-			loadErrors = append(loadErrors, e.Error())
+			if !strings.Contains(e.Msg, "no Go files") {
+				loadErrors = append(loadErrors, e.Error())
+			}
 		}
 	}
 	if len(loadErrors) > 0 {
 		return nil, fmt.Errorf("package load errors:\n%s", strings.Join(loadErrors, "\n"))
 	}
 
-	// Determine the module path from the root packages.
-	// The module path is the shortest PkgPath among root packages (non-test).
-	modulePath, err := detectModulePath(allPkgs)
-	if err != nil {
-		return nil, err
+	// 1. Discover the Target Module Path from the first valid package.
+	var targetModulePath string
+	for _, pkg := range allPkgs {
+		if pkg.Module != nil && pkg.Module.Path != "" {
+			targetModulePath = pkg.Module.Path
+			break
+		}
 	}
 
-	// Filter: keep only packages within the target module.
-	// This excludes stdlib, third-party deps, etc.
+	if targetModulePath == "" {
+		return nil, fmt.Errorf("could not detect target module path: ensure you are running inside a valid Go module (go.mod)")
+	}
+
+	// 2. Filter strictly by module identity, separating production and test variants.
 	var filtered []*packages.Package
+	var testFiltered []*packages.Package
 	seen := make(map[string]bool)
-	var testPackages []*packages.Package
-	seenTests := make(map[string]bool)
+	testSeen := make(map[string]bool)
+
 	for _, pkg := range allPkgs {
-		if pkg.Name == "" {
+		// SKIP: Standard library (pkg.Module is nil)
+		if pkg.Module == nil {
 			continue
 		}
 
-		// The generated test binary is not a source package to analyze.
+		// SKIP: Third-party dependencies or sibling workspace modules
+		if pkg.Module.Path != targetModulePath {
+			continue
+		}
+
+		// Separate test variants for package-under-test. A package copy is a
+		// test variant when it contains _test.go files.
+		isTestVariant := pkg.ForTest != "" ||
+			strings.Contains(pkg.ID, " [") && strings.HasSuffix(pkg.ID, "]")
+		if !isTestVariant {
+			for _, file := range pkg.GoFiles {
+				if strings.HasSuffix(file, "_test.go") {
+					isTestVariant = true
+					break
+				}
+			}
+		}
+		if isTestVariant {
+			if !testSeen[pkg.PkgPath] {
+				testFiltered = append(testFiltered, pkg)
+				testSeen[pkg.PkgPath] = true
+			}
+			continue
+		}
 		if strings.HasSuffix(pkg.PkgPath, ".test") {
 			continue
 		}
 
-		// Skip packages outside our module
-		if !isInModule(pkg.PkgPath, modulePath) {
-			continue
-		}
-
-		// Retain test variants separately so tests can be analyzed without
-		// duplicating package declarations or implementations.
-		if isTestVariant(pkg) {
-			if !seenTests[pkg.ID] {
-				seenTests[pkg.ID] = true
-				testPackages = append(testPackages, pkg)
-			}
-			continue
-		}
-
-		// Deduplicate (test variants share PkgPath with main package)
-		if seen[pkg.PkgPath] {
+		// SKIP: Empty or duplicate production packages
+		if pkg.Name == "" || seen[pkg.PkgPath] {
 			continue
 		}
 		seen[pkg.PkgPath] = true
@@ -120,69 +121,8 @@ func Load(cfg Config) (*Module, error) {
 	}
 
 	return &Module{
-		Path:         modulePath,
+		Path:         targetModulePath,
 		Packages:     filtered,
-		TestPackages: testPackages,
+		TestPackages: testFiltered,
 	}, nil
-}
-
-// detectModulePath finds the module path by looking at the root packages.
-func detectModulePath(pkgs []*packages.Package) (string, error) {
-	var paths []string
-	for _, pkg := range pkgs {
-		if isTestVariant(pkg) || pkg.PkgPath == "" || strings.HasSuffix(pkg.PkgPath, ".test") {
-			continue
-		}
-		// Skip stdlib (no dots in path, or starts with known prefixes)
-		if !strings.Contains(pkg.PkgPath, ".") && !strings.Contains(pkg.PkgPath, "/") {
-			continue
-		}
-		paths = append(paths, pkg.PkgPath)
-	}
-
-	if len(paths) == 0 {
-		return "", fmt.Errorf("could not detect module path: no valid packages found")
-	}
-
-	common := strings.Split(paths[0], "/")
-	for _, pkgPath := range paths[1:] {
-		parts := strings.Split(pkgPath, "/")
-		i := 0
-		for i < len(common) && i < len(parts) && common[i] == parts[i] {
-			i++
-		}
-		common = common[:i]
-	}
-
-	if len(common) == 0 {
-		shortest := paths[0]
-		for _, pkgPath := range paths[1:] {
-			if len(pkgPath) < len(shortest) {
-				shortest = pkgPath
-			}
-		}
-		return shortest, nil
-	}
-
-	// The module path is the common prefix. For simplicity, we use the
-	// shortest root package path. This works for most single-module projects.
-	// For multi-module workspaces, users should specify the module path explicitly.
-	return strings.Join(common, "/"), nil
-}
-
-func isTestVariant(pkg *packages.Package) bool {
-	if pkg.ForTest != "" {
-		return true
-	}
-	for _, file := range pkg.GoFiles {
-		if strings.HasSuffix(file, "_test.go") {
-			return true
-		}
-	}
-	return false
-}
-
-// isInModule checks if a package path belongs to the target module.
-func isInModule(pkgPath, modulePath string) bool {
-	return pkgPath == modulePath || strings.HasPrefix(pkgPath, modulePath+"/")
 }
