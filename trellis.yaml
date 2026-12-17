@@ -1,0 +1,7 @@
+version: 1
+exclude:
+  interfaces:
+    - "processor.DataProcessor"
+rules:
+  split:
+    enabled: false
