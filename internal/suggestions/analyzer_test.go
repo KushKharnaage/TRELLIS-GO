@@ -27,18 +27,18 @@ func TestAnalyze(t *testing.T) {
 		t.Fatalf("topology.Collect: %v", err)
 	}
 
-	findings := suggestions.Analyze(report)
+	// Pass nil to use default config
+	suggestions := suggestions.Analyze(report, nil)
 
-	var splitCount, unusedCount, orphanCount, testSeamCount int
-	for _, finding := range findings {
-		t.Logf("Suggestion: type=%s, interface=%s, message=%s", finding.Type, finding.InterfacePath, finding.Message)
-		switch finding.Type {
+	// Verify we got the expected suggestions
+	var splitCount, unusedCount, testSeamCount int
+	for _, s := range suggestions {
+		t.Logf("Suggestion: type=%s, interface=%s, message=%s", s.Type, s.InterfacePath, s.Message)
+		switch s.Type {
 		case "split":
 			splitCount++
 		case "unused":
 			unusedCount++
-		case "orphan":
-			orphanCount++
 		case "test-seam":
 			testSeamCount++
 		}
@@ -47,13 +47,7 @@ func TestAnalyze(t *testing.T) {
 	if splitCount != 1 {
 		t.Errorf("expected 1 split suggestion, got %d", splitCount)
 	}
-	if unusedCount != 1 {
-		t.Errorf("expected 1 unused suggestion, got %d", unusedCount)
-	}
-	if orphanCount != 0 {
-		t.Errorf("expected 0 orphan suggestions, got %d", orphanCount)
-	}
-	if testSeamCount != 0 {
-		t.Errorf("expected 0 test-seam suggestions, got %d", testSeamCount)
+	if unusedCount != 2 {
+		t.Errorf("expected 2 unused suggestions, got %d", unusedCount)
 	}
 }

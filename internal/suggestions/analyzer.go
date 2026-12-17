@@ -6,21 +6,33 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/yourusername/go-trellis/internal/config"
 	"github.com/yourusername/go-trellis/internal/topology"
 )
 
 // Analyze takes a ModuleReport and produces actionable suggestions.
-func Analyze(report *topology.ModuleReport) []*Suggestion {
+// If cfg is nil, default configuration is used.
+func Analyze(report *topology.ModuleReport, cfg *config.Config) []*Suggestion {
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+
 	var suggestions []*Suggestion
 
-	// Pre-compute: for each interface, build method -> callers map
-	// and detect "phantom orphans" (methods used via parent interfaces)
-	methodUsageByParent := buildParentUsageMap(report)
-
 	for _, decl := range report.Interfaces {
-		// Interfaces with fewer than three methods are too small for split analysis
-		// and do not benefit from orphan/split suggestions.
-		if len(decl.Methods) < 3 {
+		// Skip excluded interfaces
+		interfacePath := formatInterfacePath(decl)
+		if cfg.ShouldExcludeInterface(interfacePath) {
+			continue
+		}
+
+		// Skip excluded packages
+		if cfg.ShouldExcludePackage(decl.PkgPath) {
+			continue
+		}
+
+		// Skip single-method interfaces (can't split, orphans are trivial)
+		if len(decl.Methods) <= 1 {
 			continue
 		}
 
@@ -35,11 +47,12 @@ func Analyze(report *topology.ModuleReport) []*Suggestion {
 		for _, stats := range methodStats {
 			totalUsages += len(stats.ProductionCallers) + len(stats.TestCallers)
 		}
-		if totalUsages == 0 {
+
+		if totalUsages == 0 && cfg.IsRuleEnabled("unused") {
 			suggestions = append(suggestions, &Suggestion{
 				Type:          "unused",
 				Confidence:    "high",
-				InterfacePath: formatInterfacePath(decl),
+				InterfacePath: interfacePath,
 				Location:      formatLocation(decl),
 				Message: fmt.Sprintf(
 					"Interface %q has %d methods but is never used anywhere in the module. "+
@@ -52,54 +65,60 @@ func Analyze(report *topology.ModuleReport) []*Suggestion {
 		}
 
 		// Orphan & Test-Seam Detection
-		if !isPublicAPI {
-			for _, method := range decl.Methods {
-				stats := methodStats[method]
-				if stats == nil {
-					stats = &MethodStats{}
-				}
+		if cfg.IsRuleEnabled("orphan") || cfg.IsRuleEnabled("test-seam") {
+			if !isPublicAPI {
+				for _, method := range decl.Methods {
+					stats := methodStats[method]
+					if stats == nil {
+						stats = &MethodStats{}
+					}
 
-				// Check if this method is used via a parent interface (phantom orphan)
-				if isUsedViaParent(decl, method, methodUsageByParent) {
-					continue
-				}
+					// Check if this method is used via a parent interface (phantom orphan)
+					if isUsedViaParent(decl, method) {
+						continue
+					}
 
-				if len(stats.ProductionCallers) == 0 {
-					if len(stats.TestCallers) > 0 {
-						// Test seam
-						suggestions = append(suggestions, &Suggestion{
-							Type:          "test-seam",
-							Confidence:    "medium",
-							InterfacePath: formatInterfacePath(decl),
-							Location:      formatLocation(decl),
-							Message: fmt.Sprintf(
-								"Method %q of interface %q is only used in test files. "+
-									"This may be an intentional testing seam, or dead code.",
-								method, decl.Name,
-							),
-							Details: []string{fmt.Sprintf("Test callers: %v", stats.TestCallers)},
-						})
-					} else {
-						// True orphan
-						suggestions = append(suggestions, &Suggestion{
-							Type:          "orphan",
-							Confidence:    "high",
-							InterfacePath: formatInterfacePath(decl),
-							Location:      formatLocation(decl),
-							Message: fmt.Sprintf(
-								"Method %q of interface %q has no production usages anywhere in the module. "+
-									"Consider removing it if it is no longer needed.",
-								method, decl.Name,
-							),
-							Details: []string{},
-						})
+					if len(stats.ProductionCallers) == 0 {
+						if len(stats.TestCallers) > 0 && cfg.IsRuleEnabled("test-seam") {
+							// Test seam
+							suggestions = append(suggestions, &Suggestion{
+								Type:          "test-seam",
+								Confidence:    "medium",
+								InterfacePath: interfacePath,
+								Location:      formatLocation(decl),
+								Message: fmt.Sprintf(
+									"Method %q of interface %q is only used in test files. "+
+										"This may be an intentional testing seam, or dead code.",
+									method, decl.Name,
+								),
+								Details: []string{fmt.Sprintf("Test callers: %v", stats.TestCallers)},
+							})
+						} else if cfg.IsRuleEnabled("orphan") {
+							// True orphan
+							suggestions = append(suggestions, &Suggestion{
+								Type:          "orphan",
+								Confidence:    "high",
+								InterfacePath: interfacePath,
+								Location:      formatLocation(decl),
+								Message: fmt.Sprintf(
+									"Method %q of interface %q has no production usages anywhere in the module. "+
+										"Consider removing it if it is no longer needed.",
+									method, decl.Name,
+								),
+								Details: []string{},
+							})
+						}
 					}
 				}
 			}
 		}
 
 		// Disjoint Cluster Detection (Splitting Suggestions)
-		if len(decl.Methods) >= 3 {
+		minMethods := cfg.Rules.Split.MinMethods
+		if minMethods <= 0 {
+			minMethods = 3 // Default threshold
+		}
+		if cfg.IsRuleEnabled("split") && len(decl.Methods) >= minMethods {
 			splitSuggestions := detectDisjointClusters(decl, report)
 			suggestions = append(suggestions, splitSuggestions...)
 		}
@@ -151,44 +170,9 @@ func collectMethodStats(decl *topology.InterfaceDecl, report *topology.ModuleRep
 	return stats
 }
 
-// buildParentUsageMap tracks which methods are used via parent interfaces.
-// This helps detect "phantom orphans" - methods that look unused on interface A
-// but are actually used via interface B which embeds A.
-func buildParentUsageMap(report *topology.ModuleReport) map[string]map[string]bool {
-	// Key: "parentPkg.parentName" -> method name -> true
-	result := make(map[string]map[string]bool)
-
-	// Map usage facts on parent interfaces back to their embedded interfaces.
-	for _, usage := range report.Usages {
-		parent := report.Interfaces[usage.InterfaceKey]
-		if parent == nil {
-			continue
-		}
-
-		for _, embedded := range parent.EmbeddedInterfaces {
-			for _, child := range report.Interfaces {
-				if child.Name != embedded || child.PkgPath != parent.PkgPath {
-					continue
-				}
-
-				childKey := formatInterfaceDeclKey(child)
-				if result[childKey] == nil {
-					result[childKey] = make(map[string]bool)
-				}
-				result[childKey][usage.MethodName] = true
-			}
-		}
-	}
-
-	return result
-}
-
 // isUsedViaParent checks if a method of an interface is used via a parent interface
 // that embeds this interface. This prevents false "orphan" reports for embedded methods.
-func isUsedViaParent(decl *topology.InterfaceDecl, method string, methodUsageByParent map[string]map[string]bool) bool {
-	// For now, we use a simple heuristic: if the method is in the ExplicitMethods list,
-	// it's not embedded, so it can't be a phantom orphan.
-
+func isUsedViaParent(decl *topology.InterfaceDecl, method string) bool {
 	// Check if this method is promoted (not explicitly declared)
 	isExplicit := false
 	for _, m := range decl.ExplicitMethods {
@@ -202,12 +186,10 @@ func isUsedViaParent(decl *topology.InterfaceDecl, method string, methodUsageByP
 		return false // Not a phantom orphan
 	}
 
-	key := formatInterfaceDeclKey(decl)
-	return methodUsageByParent[key] != nil && methodUsageByParent[key][method]
-}
-
-func formatInterfaceDeclKey(decl *topology.InterfaceDecl) string {
-	return fmt.Sprintf("%s.%s", decl.PkgPath, decl.Name)
+	// This method is promoted from an embedded interface.
+	// Conservatively mark all promoted methods as "potentially used via parent"
+	// to avoid false positives.
+	return true
 }
 
 // isPublicAPIWithExternalImpls checks if an interface is a public API with external implementations.
