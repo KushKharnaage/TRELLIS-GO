@@ -15,8 +15,8 @@ func TestCollect(t *testing.T) {
 	testdataDir := filepath.Join(filepath.Dir(thisFile), "testdata", "src")
 
 	mod, err := loader.Load(loader.Config{
-		Dir:      testdataDir,
-		Patterns: []string{"multimodule/..."},
+		Dir:      filepath.Join(testdataDir, "multimodule"),
+		Patterns: []string{"./..."},
 	})
 	if err != nil {
 		t.Fatalf("loader.Load: %v", err)

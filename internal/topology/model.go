@@ -14,6 +14,7 @@ type InterfaceDecl struct {
 	PkgPath  string // e.g., "myproject/pkg/processor"
 	FileName string
 	Pos      token.Pos
+	Line     int
 
 	// Metadata
 	Name       string

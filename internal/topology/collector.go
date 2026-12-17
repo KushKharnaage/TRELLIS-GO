@@ -88,6 +88,7 @@ func discoverInterfaces(pkg *packages.Package, report *ModuleReport) {
 					NamedType:  named,
 					PkgPath:    pkg.PkgPath,
 					FileName:   pkg.Fset.Position(typeSpec.Pos()).Filename,
+					Line:       pkg.Fset.Position(typeSpec.Pos()).Line,
 					Pos:        typeSpec.Pos(),
 					Name:       typeSpec.Name.Name,
 					IsExported: ast.IsExported(typeSpec.Name.Name),
